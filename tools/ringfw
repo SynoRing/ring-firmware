@@ -8,6 +8,10 @@
     ringfw capture --duration 30       fixed-time log capture, located through the linker map
     ringfw sync-proto ../sdk           copy the protocol files from an SDK checkout
     ringfw sync-proto ../sdk --check   fail if the copy differs
+    ringfw version                     print the version in VERSION
+    ringfw version --tag v0.2.0        fail unless that tag names this version
+    ringfw release --tag v0.2.0 --repo SynoRing/ring-firmware --build build --out dist
+                                       name the build's files for a release and write manifest.json
 
 `log` and `capture` read the firmware's RTT log through a CMSIS-DAP probe.
 They attach without resetting, halting or unlocking the target, and need
@@ -17,6 +21,9 @@ meanwhile.
 Run it as `tools/ringfw ...` (or `python tools/ringfw ...` on Windows).
 """
 import argparse
+import datetime
+import hashlib
+import json
 import logging
 import re
 import shutil
@@ -37,6 +44,28 @@ DEVICEID = 0x00FFC304  # FICR DEVICEID[0]
 KEY_LINES = ("=== synoring", "Booting", "RESETREAS", "[recovery]", "[pmic] OK", "[pmic] VBAT",
              "no ACK", "failed", "IMU init", "touch init", "advertising as", "ASSERT", "FATAL",
              "FAULT", "[ota]", "[ble]")
+
+
+# MCUboot image format (bootutil/image.h).
+IMAGE_MAGIC = 0x96F3B83D
+IMAGE_HEADER = struct.Struct("<IIHHIIBBHI")  # magic, load address, header size, protected TLV
+#                                              size, image size, flags, version (major, minor,
+#                                              revision, build)
+TLV_INFO_MAGICS = (0x6907, 0x6908)  # unprotected, protected
+TLV_SHA256 = 0x10
+
+# What a release carries for each board. `kconfig` is where the board states
+# the hardware revision it reports in DeviceInfo.hw_revision.
+MODEL = "SynoRing"  # DeviceInfo.model, src/devinfo.c
+BOARDS = {
+    "ringv4": {
+        "kconfig": "boards/synoring/ringv4/Kconfig.ringv4",
+        "ota": "ring-firmware/zephyr/zephyr.signed.bin",
+        "full": "merged_ringv4_nrf54l15_cpuapp.hex",
+        "dfu_zip": "dfu_application.zip",
+    },
+}
+MANIFEST_SCHEMA = 1
 
 
 class NoProbe(RuntimeError):
@@ -237,6 +266,162 @@ def cmd_sync_proto(args):
     return 0
 
 
+def read_version():
+    """The firmware version in VERSION, as (text, (major, minor, patch)).
+
+    The text is what the ring reports as DeviceInfo.fw_version: "0.2.0", or
+    "0.2.0-dev" when EXTRAVERSION is set.
+    """
+    fields = {}
+    for line in (ROOT / "VERSION").read_text(encoding="utf-8").splitlines():
+        key, sep, value = line.partition("=")
+        if sep:
+            fields[key.strip()] = value.strip()
+    try:
+        numbers = tuple(int(fields[key]) for key in ("VERSION_MAJOR", "VERSION_MINOR", "PATCHLEVEL"))
+    except (KeyError, ValueError):
+        sys.exit("ringfw: VERSION needs VERSION_MAJOR, VERSION_MINOR and PATCHLEVEL")
+    if int(fields.get("VERSION_TWEAK") or 0):
+        sys.exit("ringfw: VERSION_TWEAK must be 0: releases are numbered major.minor.patch")
+    text = "%d.%d.%d" % numbers
+    extra = fields.get("EXTRAVERSION", "")
+    if extra and not re.fullmatch(r"[0-9A-Za-z.]+", extra):
+        sys.exit("ringfw: EXTRAVERSION %r: letters, digits and dots only" % extra)
+    return (text + "-" + extra if extra else text), numbers
+
+
+def tag_error(tag, version):
+    """Why `tag` does not name `version`, or None when it does."""
+    if tag == "v" + version:
+        return None
+    return "tag %s does not name the version in VERSION (%s): expected v%s" % (tag, version, version)
+
+
+def read_protocol():
+    """The protocol version of proto/synoring.proto, as (text, wire number)."""
+    source = (ROOT / "proto" / "synoring.proto").read_text(encoding="utf-8")
+    match = re.search(r"\bPROTO_VERSION\s*=\s*(\d+)\s*;", source)
+    if not match:
+        sys.exit("ringfw: no PROTO_VERSION in proto/synoring.proto")
+    wire = int(match.group(1))
+    return "%d.%d.%d" % (wire // 10000, wire // 100 % 100, wire % 100), wire
+
+
+def read_hw_revision(board):
+    """The hardware revision a board reports, from the default in its Kconfig."""
+    source = (ROOT / BOARDS[board]["kconfig"]).read_text(encoding="utf-8")
+    match = re.search(r"^config SYNORING_HW_REV\n(?:[ \t]+.*\n)*?[ \t]+default \"([^\"]+)\"",
+                      source, re.MULTILINE)
+    if not match:
+        sys.exit("ringfw: no SYNORING_HW_REV default in %s" % BOARDS[board]["kconfig"])
+    return match.group(1)
+
+
+def read_image(data, name="image"):
+    """Version and hash of an MCUboot image; exits when `data` is not a sound one.
+
+    The hash is the image's SHA-256 record, which the ring reports for the
+    image in each slot. It covers the header, the firmware and the protected
+    records, and is checked here against the bytes.
+    """
+    if len(data) < IMAGE_HEADER.size:
+        sys.exit("ringfw: %s is too short to be an MCUboot image" % name)
+    (magic, _load, header_size, protected_size, image_size, _flags,
+     major, minor, revision, build) = IMAGE_HEADER.unpack_from(data)
+    if magic != IMAGE_MAGIC:
+        sys.exit("ringfw: %s is not an MCUboot image" % name)
+    hashed = header_size + image_size + protected_size
+    recorded = None
+    offset = header_size + image_size
+    while offset + 4 <= len(data):
+        info_magic, total = struct.unpack_from("<HH", data, offset)
+        if info_magic not in TLV_INFO_MAGICS or total < 4:
+            break
+        entry = offset + 4
+        while entry + 4 <= offset + total:
+            kind, length = struct.unpack_from("<HH", data, entry)
+            if kind == TLV_SHA256 and length == 32:
+                recorded = data[entry + 4:entry + 36]
+            entry += 4 + length
+        offset += total
+    if recorded is None:
+        sys.exit("ringfw: %s carries no SHA-256 record" % name)
+    if hashed > len(data) or hashlib.sha256(data[:hashed]).digest() != recorded:
+        sys.exit("ringfw: the SHA-256 record of %s does not match its contents" % name)
+    return {"version": (major, minor, revision), "build": build, "hash": recorded.hex()}
+
+
+def cmd_version(args):
+    """Print the firmware version, or check that a tag names it."""
+    version, _ = read_version()
+    if args.tag:
+        error = tag_error(args.tag, version)
+        if error:
+            sys.exit("ringfw: " + error)
+        print("%s names version %s" % (args.tag, version))
+    else:
+        print(version)
+    return 0
+
+
+def cmd_release(args):
+    """Collect a build's files under release names and describe them in manifest.json.
+
+    The manifest is what an updater reads: for each board, where the update
+    image is, how long it is and its SHA-256, next to the firmware and
+    protocol versions. Nothing is uploaded; the files are written to --out.
+    """
+    version, numbers = read_version()
+    error = tag_error(args.tag, version)
+    if error:
+        sys.exit("ringfw: " + error)
+    protocol, wire = read_protocol()
+    base = "https://github.com/%s/releases/download/%s/" % (args.repo, args.tag)
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    def publish(source, name):
+        if not source.is_file():
+            sys.exit("ringfw: %s is missing from the build" % source)
+        data = source.read_bytes()
+        (args.out / name).write_bytes(data)
+        return data, {"file": name, "url": base + name, "size": len(data),
+                      "sha256": hashlib.sha256(data).hexdigest()}
+
+    images = []
+    for board, files in BOARDS.items():
+        stem = "synoring-%s-%s" % (board, version)
+        data, ota = publish(args.build / files["ota"], stem + ".bin")
+        image = read_image(data, files["ota"])
+        if image["version"] != numbers:
+            sys.exit("ringfw: %s is version %d.%d.%d, VERSION says %s"
+                     % ((files["ota"],) + image["version"] + (version,)))
+        ota["image_hash"] = image["hash"]
+        images.append({
+            "board": board,
+            "model": MODEL,
+            "hw_revisions": [read_hw_revision(board)],
+            "ota": ota,
+            "full": publish(args.build / files["full"], stem + "-full.hex")[1],
+            "dfu_zip": publish(args.build / files["dfu_zip"], stem + "-dfu.zip")[1],
+        })
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "version": version,
+        "tag": args.tag,
+        "prerelease": "-" in version,
+        "date": args.date or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "commit": args.commit,
+        "protocol": {"version": protocol, "wire": wire},
+        "notes": "https://github.com/%s/releases/tag/%s" % (args.repo, args.tag),
+        "images": images,
+    }
+    (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                            encoding="utf-8", newline="\n")
+    for path in sorted(args.out.iterdir()):
+        print("%9d  %s" % (path.stat().st_size, path.name))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="ringfw", description="Developer tools for the SynoRing firmware.")
@@ -277,6 +462,24 @@ def main(argv=None):
     sync.add_argument("--check", action="store_true",
                       help="do not copy; exit 1 if proto/ differs from the checkout")
     sync.set_defaults(run=cmd_sync_proto)
+
+    version = commands.add_parser("version", help="print the firmware version, or check a tag",
+                                  description=cmd_version.__doc__)
+    version.add_argument("--tag", help="exit 1 unless this tag is \"v\" followed by the version")
+    version.set_defaults(run=cmd_version)
+
+    release = commands.add_parser("release", help="prepare the files of a release from a build",
+                                  description=cmd_release.__doc__)
+    release.add_argument("--tag", required=True, help="the release tag, \"v\" followed by the version")
+    release.add_argument("--repo", required=True,
+                         help="GitHub repository the release belongs to, as owner/name")
+    release.add_argument("--build", type=Path, default=Path("build"),
+                         help="build directory, or a copy of its release files (default: build)")
+    release.add_argument("--out", type=Path, default=Path("dist"),
+                         help="directory to write the release files to (default: dist)")
+    release.add_argument("--commit", default="", help="commit the build was made from")
+    release.add_argument("--date", default="", help="release time, ISO 8601 UTC (default: now)")
+    release.set_defaults(run=cmd_release)
 
     args = parser.parse_args(argv)
     return args.run(args)

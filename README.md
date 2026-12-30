@@ -99,6 +99,95 @@ synosdk ota build/ring-firmware/zephyr/zephyr.signed.bin
 Any MCUmgr client that speaks SMP over BLE works as well. The ring swaps
 images on the next reset and reverts if the new image is not confirmed.
 
+## Releases
+
+Released firmware is on the
+[releases page](https://github.com/SynoRing/ring-firmware/releases). A release
+carries, for each board:
+
+| File | Contents |
+| --- | --- |
+| `synoring-<board>-<version>.bin` | Application image for update over BLE |
+| `synoring-<board>-<version>-full.hex` | Bootloader + application, for a debug probe |
+| `synoring-<board>-<version>-dfu.zip` | The update image packaged for nRF tools |
+| `manifest.json` | Describes the files above, for updaters |
+
+### The manifest
+
+The manifest of the latest release is always at
+
+```
+https://github.com/SynoRing/ring-firmware/releases/latest/download/manifest.json
+```
+
+Pre-releases (a version with a suffix, such as `0.3.0-rc1`) are never the
+latest release.
+
+```json
+{
+  "schema": 1,
+  "version": "0.2.0",
+  "tag": "v0.2.0",
+  "prerelease": false,
+  "date": "2027-01-01T00:00:00Z",
+  "commit": "<git commit the release was built from>",
+  "protocol": { "version": "0.1.1", "wire": 101 },
+  "notes": "https://github.com/SynoRing/ring-firmware/releases/tag/v0.2.0",
+  "images": [
+    {
+      "board": "ringv4",
+      "model": "SynoRing",
+      "hw_revisions": ["v4"],
+      "ota": { "file": "...", "url": "https://...", "size": 270978, "sha256": "...", "image_hash": "..." },
+      "full": { "file": "...", "url": "https://...", "size": 828155, "sha256": "..." },
+      "dfu_zip": { "file": "...", "url": "https://...", "size": 271763, "sha256": "..." }
+    }
+  ]
+}
+```
+
+- `version` is what a ring running this release reports as
+  `DeviceInfo.fw_version`; `protocol.wire` is its `DeviceInfo.proto_version`.
+- An image is for a ring whose `DeviceInfo.model` equals `model` and whose
+  `DeviceInfo.hw_revision` is listed in `hw_revisions`.
+- `sha256` is the SHA-256 of the file. `image_hash` is the hash MCUboot keeps
+  for the image, which the ring reports for each image slot: after an update,
+  the active slot of the ring has this hash.
+- `schema` grows by one when a change could break a reader. Readers ignore
+  fields they do not know and stop at a `schema` they do not know.
+
+### Updating a ring from an application
+
+1. Fetch the manifest and take the entry of `images` that matches the ring's
+   `model` and `hw_revision`. No entry: this release is not for that ring.
+2. Offer the update when `version` is newer than the ring's `fw_version`, and
+   only when the application speaks `protocol.wire` (the SDKs accept every
+   protocol version with the same major and minor number as their own).
+3. Download `ota.url` and check `ota.size` and `ota.sha256` before sending
+   anything to the ring.
+4. Upload the file to the ring over MCUmgr SMP (image upload, mark for test,
+   reset), as `synosdk ota` does. Keep the ring on its charger meanwhile.
+5. Reconnect. The update is complete when the ring reports `version`; the new
+   image confirms itself once it runs, and MCUboot returns to the previous
+   image when it does not.
+
+GitHub serves release files without CORS headers, so a web page cannot fetch
+them directly: download them from a native process (in Electron, the main
+process) or through a server of your own.
+
+### Cutting a release
+
+1. Set `VERSION` to the version to release, with an empty `EXTRAVERSION` (or
+   a suffix such as `rc1` for a pre-release), and commit.
+2. Tag that commit `v<version>` and push the tag:
+   `git tag v0.2.0 && git push origin v0.2.0`.
+3. The release workflow checks that the tag names the version in `VERSION`,
+   runs CI, and publishes the release with its files and manifest.
+4. Afterwards move `VERSION` on, for example to `0.3.0` with `EXTRAVERSION`
+   `dev`, so that builds from `main` are not mistaken for the release.
+
+`tools/ringfw release` writes the same files and manifest from a local build.
+
 ## Protocol
 
 `proto/synoring.proto` and `proto/synoring.options` are copied from
@@ -118,6 +207,8 @@ if the copy differs from the SDK revision named in `proto/SDK_REF` (a tag, or
 | `ringfw log` | Follows the ring's log over SWD until Ctrl+C, across reboots and power drops. `--key` keeps only the lines that tell a boot's story, `--save FILE` also writes them to a file |
 | `ringfw capture` | Captures the log for a fixed time, locating it through the linker map of the image on the ring; `--touch-debug` turns on the touch controller's diagnostics meanwhile |
 | `ringfw sync-proto <sdk>` | Copies `proto/` from an SDK checkout; `--check` only compares |
+| `ringfw version` | Prints the version in `VERSION`; `--tag v0.2.0` fails unless the tag names it |
+| `ringfw release` | Names a build's files for a release and writes `manifest.json` |
 
 `log` and `capture` need a CMSIS-DAP probe and pyOCD 0.42 or newer. They
 attach without resetting or halting the ring.
