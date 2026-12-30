@@ -29,6 +29,7 @@ struct bt_data { int dummy; };
 #define BT_DATA(...) {0}
 static const char *bt_get_name(void) { return "RingV1-TEST"; }
 static void stream_profile_disconnected(void) {}
+static void touch_tx_disconnected(void) {}
 static void stream_profile_link_updated(void) {}
 struct bt_conn_le_phy_info {int unused;};
 #define ARG_UNUSED(x) ((void)(x))

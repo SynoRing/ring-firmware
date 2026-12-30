@@ -52,12 +52,15 @@ static int imu_fifo_configure(bool on, int batch) { (void)on; (void)batch; retur
 static void tx_ring_clear(int *q) { (void)q; }
 static int ble_request_link(int a,int b,int c,int d) { (void)a;(void)b;(void)c;(void)d;return 0; }
 static bool pmic_vin_present(void) { return true; }
+static bool imu_subscribed = true;
+static bool ble_imu_subscribed(void) { return imu_subscribed; }
 static struct k_work_delayable *k_work_delayable_from_work(struct k_work *w) { return (void *)w; }
 static void k_work_reschedule(struct k_work_delayable *w, int t) {
     (void)t; if (w == &subscription_work) ++retry_count;
 }
 '''
     definitions += re.search(r"struct stream_settings \{.*?\};", header, re.S)[0]
+    definitions += "\n" + re.search(r"#define IDLE_SETTINGS .*", src)[0] + "\n"
     definitions += re.search(r"static const struct stream_settings presets\[\] = \{.*?\n\};",
                              src, re.S)[0]
     definitions += "\nstatic struct stream_settings cfg;\n"
@@ -84,6 +87,19 @@ int main(void) {
     assert(cfg.batch == 12 && cfg.ci_min == 24 && cfg.ci_max == 40 && !record_boosted);
     assert(cfg.latency == 0 && cfg.phy == 2 && cfg.retry);
     assert(cfg.buffer_ms == 3000 && cfg.gate_dps == 0);
+    // IDLE: 30-45 ms with latency 30 (sleeps up to 1.4 s, sends within 45 ms).
+    profile_pending = false; subscribed = false;
+    subscription_work_fn(&subscription_work.work);
+    assert(cfg.profile == 0 && cfg.ci_min == 24 && cfg.ci_max == 36 && cfg.latency == 30);
+    assert((uint32_t)cfg.ci_max * (cfg.latency + 1) * 1250 < 2000000);  // Apple: <= 2 s
+    assert(cfg.touch_ms == 40);
+    // A touch-only subscription stays on the IDLE link; an IMU one leaves it.
+    profile_pending = false; subscribed = true; imu_subscribed = false;
+    subscription_work_fn(&subscription_work.work);
+    assert(cfg.profile == 0 && !profile_pending);
+    imu_subscribed = true;
+    subscription_work_fn(&subscription_work.work);
+    assert(cfg.profile == 1 && cfg.latency == 0);  // REALTIME on VIN
     return 0;
 }
 '''

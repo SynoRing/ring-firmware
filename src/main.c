@@ -9,6 +9,7 @@
 #include "imu.h"
 #include "ble_service.h"
 #include "touch.h"
+#include "touch_tx.h"
 #include "pmic.h"
 #include "battery_monitor.h"
 #include "devclock.h"
@@ -597,7 +598,9 @@ static void touch_thread(void *a, void *b, void *c)
 				uint8_t buf[synoring_TouchFrame_size]; size_t len = 0;
 				if (ble_touch_subscribed() &&
 				    proto_encode(synoring_TouchFrame_fields, &f, buf, sizeof(buf), &len)) {
-					ble_notify_touch(buf, (uint16_t)len);
+					/* Never blocks: a slow link gets the newest frame, not
+					 * a backlog, and the release frame in any case. */
+					touch_tx_submit(buf, (uint16_t)len, was_active && !active);
 				}
 			}
 			if (active) power_activity();

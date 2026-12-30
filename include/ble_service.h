@@ -17,7 +17,9 @@ void ble_set_status_filler(ble_status_fill_t f);
 int ble_notify_imu(const uint8_t *buf, uint16_t len);
 int ble_notify_event(const uint8_t *buf, uint16_t len);
 int ble_notify_status(const uint8_t *buf, uint16_t len);
-int ble_notify_touch(const uint8_t *buf, uint16_t len);
+/* `sent`, when given, runs once the frame has left the radio. It does not run
+ * for a frame the stack drops (error, disconnect). */
+int ble_notify_touch(const uint8_t *buf, uint16_t len, void (*sent)(void));
 
 bool ble_imu_subscribed(void);
 bool ble_touch_subscribed(void);

@@ -4,6 +4,7 @@
 #include "stream_profile.h"
 #include "synoring.pb.h"
 #include "status_transport.h"
+#include "touch_tx.h"
 #include <errno.h>
 #include <string.h>
 #include <zephyr/kernel.h>
@@ -211,6 +212,7 @@ static void connected(struct bt_conn *conn, uint8_t err)
 	if (mtu_err) {
 		printk("[ble] MTU exchange submit failed (%d)\n", mtu_err);
 	}
+	stream_profile_connected();
 }
 
 static void security_changed(struct bt_conn *conn, bt_security_t level,
@@ -233,6 +235,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 	evt_ccc_on = false;
 	stat_ccc_on = false;
 	touch_ccc_on = false;
+	touch_tx_disconnected();
 	stream_profile_disconnected();
 }
 
@@ -305,9 +308,24 @@ int ble_notify_event(const uint8_t *b, uint16_t l)
 	return evt_ccc_on ? notify_idx(10, b, l) : -EACCES;
 }
 
-int ble_notify_touch(const uint8_t *b, uint16_t l)
+static void touch_sent(struct bt_conn *conn, void *user_data)
 {
-	return touch_ccc_on ? notify_idx(13, b, l) : -EACCES;
+	ARG_UNUSED(conn);
+	((void (*)(void))user_data)();
+}
+
+int ble_notify_touch(const uint8_t *b, uint16_t l, void (*sent)(void))
+{
+	if (!touch_ccc_on) return -EACCES;
+	struct bt_conn *conn = conn_acquire();
+	if (!conn) return -ENOTCONN;
+	struct bt_gatt_notify_params params = {
+		.attr = &synoring_svc.attrs[13], .data = b, .len = l,
+		.func = sent ? touch_sent : NULL, .user_data = (void *)sent,
+	};
+	int rc = l > bt_gatt_get_mtu(conn) - 3 ? -EMSGSIZE : bt_gatt_notify_cb(conn, &params);
+	bt_conn_unref(conn);
+	return rc;
 }
 
 bool ble_touch_subscribed(void)

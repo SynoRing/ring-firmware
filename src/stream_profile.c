@@ -10,9 +10,22 @@
 #include <zephyr/mgmt/mcumgr/grp/img_mgmt/img_mgmt_callbacks.h>
 
 K_MUTEX_DEFINE(stream_lock);
-static struct stream_settings cfg = {0, 2, 160, 320, 4, 0, 200, 1, false};
+/* IDLE: 30-45 ms with peripheral latency 30. The ring still sleeps up to
+ * 1.4 s between events when it has nothing to send, but whatever it does have
+ * (touch frames) leaves at the next 45 ms event with no link change. A long
+ * interval instead made every start wait for a connection update, which the
+ * central schedules by how seldom the ring listens: 11-13 s from 400 ms /
+ * latency 4, against 4-7 s from here (Windows, measured 2026-12-29).
+ * touch_ms: one frame per connection event. */
+#define IDLE_SETTINGS {0, 2, 24, 36, 30, 0, 40, 1, false}
+/* Strip polling while a finger rests on it and no client listens. */
+#define TOUCH_UNWATCHED_MS 200
+/* After connecting, the client gets this long for discovery and its first
+ * commands on the link the central chose before the ring asks for its own. */
+#define CONNECT_LINK_DELAY_MS 5000
+static struct stream_settings cfg = IDLE_SETTINGS;
 static const struct stream_settings presets[] = {
-    {0, 2, 160, 320, 4, 0, 200, 1, false},
+    IDLE_SETTINGS,
     {1, 2, 6, 12, 0, 0, 10, 2, false},
     /* RECORD: 30-50 ms while the link keeps up; stream_submit() boosts to
      * 7.5-15 ms while a backlog builds (see record_link_adapt). */
@@ -157,7 +170,10 @@ static void subscription_work_fn(struct k_work *w)
     int rc = 0;
     k_mutex_lock(&stream_lock, K_FOREVER);
     if (!subscribed) rc = stream_profile_apply(0, NULL, 0);
-    else if (cfg.profile == 0) rc = stream_profile_apply(default_profile(), NULL, 0);
+    // Touch frames travel on the IDLE link as they are; only an IMU stream
+    // needs a faster one. A touch client that wants more asks for a profile.
+    else if (cfg.profile == 0 && ble_imu_subscribed())
+        rc = stream_profile_apply(default_profile(), NULL, 0);
     k_mutex_unlock(&stream_lock);
     if (rc == -EBUSY)
         k_work_reschedule(k_work_delayable_from_work(w), K_MSEC(100));
@@ -165,6 +181,16 @@ static void subscription_work_fn(struct k_work *w)
 K_WORK_DELAYABLE_DEFINE(subscription_work, subscription_work_fn);
 void stream_profile_subscriptions(bool any)
 { subscribed = any; k_work_reschedule(&subscription_work, K_NO_WAIT); }
+void stream_profile_connected(void)
+{
+    // The central picks the first link (Windows: 15 ms, no latency) and nothing
+    // asked for another one until the first profile change, so an untouched
+    // connection stayed on the most expensive link.
+    k_mutex_lock(&stream_lock, K_FOREVER);
+    link_attempts = 0;
+    k_work_reschedule(&link_work, K_MSEC(CONNECT_LINK_DELAY_MS));
+    k_mutex_unlock(&stream_lock);
+}
 void stream_profile_disconnected(void)
 {
     wanted = false; subscribed = false; profile_pending = false;
@@ -174,7 +200,12 @@ void stream_profile_link_updated(void)
 {
     // Keep the 100 ms deadline to allow both PHY and interval callbacks to settle.
 }
-uint32_t stream_touch_ms(void) { return cfg.touch_ms; }
+uint32_t stream_touch_ms(void)
+{
+    if (cfg.profile == synoring_StreamProfile_PROFILE_IDLE && !ble_touch_subscribed())
+        return TOUCH_UNWATCHED_MS;
+    return cfg.touch_ms;
+}
 uint32_t stream_gate_dps(void) { return cfg.gate_dps; }
 void stream_profile_status(synoring_DeviceStatus *s)
 {

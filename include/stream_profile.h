@@ -17,6 +17,7 @@ int stream_start(bool enabled);
 bool stream_running(void);
 void stream_profile_status(synoring_DeviceStatus *s);
 void stream_profile_subscriptions(bool any);
+void stream_profile_connected(void);
 void stream_profile_disconnected(void);
 void stream_profile_link_updated(void);
 uint32_t stream_touch_ms(void);
