@@ -29,7 +29,11 @@ One board is supported: `ringv4/nrf54l15/cpuapp`.
 - Optional orientation quaternion per sample from the IMU's 6-axis fusion
   (accelerometer + gyroscope, no magnetometer: heading is relative and
   drifts). Up to 480 Hz; at 960 Hz each value covers two samples.
-- Touch frames: position along the strip plus per-electrode counts.
+- Optional Qvar (electrostatic charge variation) value per sample from the
+  IMU's Qvar channel, at IMU rates up to 240 Hz.
+- Touch frames: position along the strip plus per-electrode counts. Touch
+  thresholds, sensitivity and a per-electrode sensitivity step and gain are
+  adjustable and stored; the baselines can be retaken on command.
 - Stream profiles for low latency, loss-free recording, or a caller-defined
   link, including a motion gate that pauses the stream while the ring rests.
 - Clock synchronization, device naming, battery and charger status.
@@ -130,19 +134,6 @@ python -m pytest tests/host
 Tests that need the generated protobuf code look for it in
 `build/ring-firmware/proto` (set `SYNORING_PROTO_GEN` to override) and need
 `NANOPB_ROOT` to point at `modules/lib/nanopb` of the nRF Connect SDK.
-
-## Hardware validation status
-
-The following were added for the first public release and build cleanly, but
-have **not yet been exercised on a ring**:
-
-- 480 Hz and 960 Hz sample rates, which read the IMU FIFO in one burst.
-- Orientation output (on-chip fusion enable, FIFO layout, axis convention,
-  convergence time, heading drift, added supply current).
-- The advertising layout with the service UUID in the advertising packet and
-  the name in the scan response.
-
-Everything else is unchanged from firmware that has been running on rings.
 
 ## License
 
