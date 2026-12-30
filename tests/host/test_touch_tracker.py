@@ -58,7 +58,7 @@ int main(void) {
     // Equal broad contact remains centered; mirror symmetry is preserved.
     int16_t broad[6] = {200,200,200,200,200,200};
     touch_tracker_update(&t,broad,true,50); assert(t.position==500);
-    struct touch_config c = {75,55,25,40,3};
+    struct touch_config c = TOUCH_CONFIG_UNIFORM(75,55,25,40,3);
     assert(touch_config_valid(&c));
     t = (struct touch_tracker){0};
     int16_t card[6] = {0,0,83,0,0,0};
@@ -70,6 +70,40 @@ int main(void) {
     c.sensitivity=3; c.release_ms=251; assert(!touch_config_valid(&c));
     c.release_ms=0; assert(touch_config_valid(&c));
     touch_tracker_update_config(&t,empty,true,110,&c); assert(!t.active);
+    // Per-electrode chip offsets: every sensitivity + offset must stay 0..3.
+    c = (struct touch_config)TOUCH_CONFIG_UNIFORM(180,140,50,40,1);
+    c.electrode_offset[0] = -1; c.electrode_offset[5] = 2; assert(touch_config_valid(&c));
+    c.electrode_offset[0] = -2; assert(!touch_config_valid(&c));
+    c.electrode_offset[0] = 0; c.electrode_offset[5] = 3; assert(!touch_config_valid(&c));
+    c.electrode_offset[5] = 0;
+    c.electrode_gain[2] = 24; assert(!touch_config_valid(&c));
+    c.electrode_gain[2] = 401; assert(!touch_config_valid(&c));
+    c.electrode_gain[2] = 400; assert(touch_config_valid(&c));
+    c.electrode_gain[2] = 100;
+    // A weak end electrode (45 % of the others) is not recognised alone...
+    t = (struct touch_tracker){0};
+    int16_t weak_end[6] = {100,0,0,0,0,0};
+    touch_tracker_update_config(&t,weak_end,true,200,&c); assert(!t.active);
+    // ...and drags a two-electrode contact towards its strong neighbour.
+    int16_t between[6] = {90,200,0,0,0,0};
+    touch_tracker_update_config(&t,between,true,210,&c);
+    assert(t.active && t.position == 158);
+    // With its gain it reaches the threshold and the pair reads as centred.
+    c.electrode_gain[0] = 222;
+    t = (struct touch_tracker){0};
+    touch_tracker_update_config(&t,weak_end,true,220,&c);
+    assert(t.active && t.position == 0);
+    touch_tracker_update_config(&t,between,true,230,&c);
+    assert(t.position == 100);
+    // The noise floor applies to the scaled count as well: 30 raw is 66 scaled.
+    int16_t floor[6] = {30,255,0,0,0,0};
+    touch_tracker_update_config(&t,floor,true,240,&c);
+    assert(t.position > 180 && t.position < 200);
+    // A gain below 100 % suppresses an electrode that reads too high.
+    c.electrode_gain[0] = 100; c.electrode_gain[3] = 50;
+    t = (struct touch_tracker){0};
+    int16_t hot[6] = {0,0,0,255,0,0};
+    touch_tracker_update_config(&t,hot,true,250,&c); assert(!t.active);
     return 0;
 }
 '''

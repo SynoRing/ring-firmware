@@ -30,7 +30,15 @@ static void maximum(void)
     source.has_supply_monitor = true;
     source.supply_monitor = (synoring_SupplyMonitor){UINT32_MAX, true, true, true, true, UINT32_MAX};
     source.has_touch_config = true;
-    source.touch_config = (synoring_TouchConfig){UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    synoring_TouchConfig *tc = &source.touch_config;
+    tc->enter_threshold = tc->hold_threshold = tc->noise_floor = UINT32_MAX;
+    tc->release_ms = tc->sensitivity = UINT32_MAX;
+    source.touch_config.electrode_sensitivity_offset_count = 6;
+    source.touch_config.electrode_gain_pct_count = 6;
+    for (int i = 0; i < 6; i++) {
+        source.touch_config.electrode_sensitivity_offset[i] = INT8_MIN;
+        source.touch_config.electrode_gain_pct[i] = UINT16_MAX;
+    }
     source.boot_id = UINT64_MAX;
     source.orientation = true;
     source.has_power_diagnostics = true;
@@ -62,8 +70,10 @@ int main(void)
     out.guard = 0xa5;
     size_t size = 0;
     assert(proto_encode(synoring_DeviceStatus_fields, &source, out.data, sizeof(out.data), &size));
-    assert(size == synoring_DeviceStatus_size && size == sizeof(out.data) && out.guard == 0xa5);
-    assert(!proto_encode(synoring_DeviceStatus_fields, &source, out.data, sizeof(out.data) - 1, &size));
+    /* Repeated fields are sized for the unpacked form but sent packed, so the
+     * largest real message is below synoring_DeviceStatus_size. */
+    assert(size == 392 && size <= sizeof(out.data) && out.guard == 0xa5);
+    assert(!proto_encode(synoring_DeviceStatus_fields, &source, out.data, 391, &size));
     synoring_DeviceStatus s = source, decoded;
     assert(!status_encode_notify(&s, sizeof(out.data), out.data, sizeof(out.data), &size));
     assert(s.has_power_diagnostics && s.power_diagnostics.sample_seq == UINT32_MAX);
@@ -73,16 +83,16 @@ int main(void)
     assert(decoded.power_diagnostics.register_valid_mask == UINT32_MAX);
     s = source;
     assert(!status_encode_notify(&s, 244, out.data, sizeof(out.data), &size));
-    assert(!s.has_power_diagnostics && size == 188); /* MTU247: fallback */
+    assert(!s.has_power_diagnostics && size == 222); /* MTU247: fallback */
     s = source;
-    assert(!status_encode_notify(&s, 188, out.data, sizeof(out.data), &size) && size == 188);
+    assert(!status_encode_notify(&s, 222, out.data, sizeof(out.data), &size) && size == 222);
     s = source;
     assert(status_encode_notify(&s, 20, out.data, sizeof(out.data), &size) == -EMSGSIZE && !size);
     assert(out.guard == 0xa5);
     s = source;
     assert(status_encode_notify(&s, 244, out.data, 16, &size) == -ENOBUFS && !size);
-    uint8_t original[synoring_DeviceStatus_size]; assert(fill(original, sizeof(original)) == synoring_DeviceStatus_size);
-    struct status_blob cache = {0}; uint8_t result[synoring_DeviceStatus_size]; fills = 0;
+    uint8_t original[392]; assert(fill(original, sizeof(original)) == 392);
+    struct status_blob cache = {0}; uint8_t result[392]; fills = 0;
     assert(status_blob_read(&cache, fill, result, 20, 1, 0) == -ESTALE);
     assert(status_blob_read(&cache, fill, result, 20, 0, 0) == 20 && fills == 1);
     source.battery_pct = 1; source.power_diagnostics.sample_seq = 123;
@@ -91,15 +101,15 @@ int main(void)
         assert(status_blob_read(&cache, fill, result + offset, 20, offset, offset) == (int)(remain < 20 ? remain : 20));
     }
     assert(fills == 1 && !memcmp(original, result, sizeof(result)));
-    assert(status_blob_read(&cache, fill, result, 20, synoring_DeviceStatus_size, 1000) == 0);
-    assert(status_blob_read(&cache, fill, result, 20, synoring_DeviceStatus_size + 1, 1000) == -EINVAL);
+    assert(status_blob_read(&cache, fill, result, 20, 392, 1000) == 0);
+    assert(status_blob_read(&cache, fill, result, 20, 393, 1000) == -EINVAL);
     assert(status_blob_read(&cache, fill, result, 20, 20, STATUS_READ_TTL_MS) == -ESTALE);
-    assert(status_blob_read(&cache, fill, result, synoring_DeviceStatus_size, 0, STATUS_READ_TTL_MS) > 0 && fills == 2);
+    assert(status_blob_read(&cache, fill, result, 392, 0, STATUS_READ_TTL_MS) > 0 && fills == 2);
     assert(proto_decode(synoring_DeviceStatus_fields, &decoded, result, cache.size));
     assert(decoded.battery_pct == 1 && decoded.power_diagnostics.sample_seq == 123);
     cache.valid = false; /* connection disconnect/new lifetime */
     assert(status_blob_read(&cache, fill, result, 20, 20, STATUS_READ_TTL_MS) == -ESTALE);
     assert(status_blob_read(&cache, fail_fill, result, 20, 0, 0) == -EIO && !cache.valid);
-    puts("PASS: nanopb synoring_DeviceStatus_size-byte max/guard, compact/omitted MTU fallback, immutable long read");
+    puts("PASS: nanopb 392-byte max/guard, compact/omitted MTU fallback, immutable long read");
     return 0;
 }

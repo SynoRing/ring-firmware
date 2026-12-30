@@ -14,3 +14,12 @@ properties:
     required: true
     description: |
       INT1 output. Also the System OFF motion wake source (SENSE high).
+
+  qvar-pins:
+    type: int
+    default: 0
+    enum: [0, 1, 2, 3]
+    description: |
+      Qvar input pins that carry an electrode: bit 0 = AH1/QVAR1 (pin 6),
+      bit 1 = AH2/QVAR2 (pin 9). 0 keeps Qvar off (both pins strapped).
+      A pin strapped to GND stays out of the mask (single-ended electrode).

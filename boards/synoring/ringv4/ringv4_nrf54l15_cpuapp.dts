@@ -104,6 +104,9 @@
 		compatible = "synoring,lsm6dsv16bx";
 		reg = <0x6a>;
 		irq-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;                  /* INT1 -> E7 P1.07 */
+		/* Pin 6 (AH1/QVAR1) -> C30 110 pF, R14 499R -> tongue electrode
+		 * E_QV1; pin 9 (AH2/QVAR2) is strapped to GND. */
+		qvar-pins = <1>;
 	};
 };
 

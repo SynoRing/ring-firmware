@@ -25,5 +25,7 @@ void imu_wait(void);
 int imu_read_batch(synoring_ImuBatch *batch);
 int imu_wake_on_motion(bool enabled);
 bool imu_motion_pending(void);
+/* True when the board wires a Qvar electrode; ImuSample.qvar then carries data. */
+bool imu_has_qvar(void);
 
 #endif /* SYNORING_IMU_H_ */

@@ -173,6 +173,12 @@ static void fill_status(synoring_DeviceStatus *s)
 	s->touch_config.noise_floor = tc.noise_floor;
 	s->touch_config.release_ms = tc.release_ms;
 	s->touch_config.sensitivity = tc.sensitivity;
+	s->touch_config.electrode_sensitivity_offset_count = TOUCH_ELECTRODES;
+	s->touch_config.electrode_gain_pct_count = TOUCH_ELECTRODES;
+	for (int i = 0; i < TOUCH_ELECTRODES; i++) {
+		s->touch_config.electrode_sensitivity_offset[i] = tc.electrode_offset[i];
+		s->touch_config.electrode_gain_pct[i] = tc.electrode_gain[i];
+	}
 }
 
 static void send_ack(uint32_t req_id, synoring_AckStatus st, const char *detail)
@@ -217,14 +223,18 @@ static uint16_t status_filler(uint8_t *buf, uint16_t bufsz)
 static atomic_t touch_config_busy;
 static struct touch_config requested_touch_config;
 static uint32_t touch_config_req_id;
+static bool touch_recalibrate_requested;
 
 static void apply_touch_config_work(struct k_work *work)
 {
     ARG_UNUSED(work);
-    int rc = power_suspending() ? -EBUSY : touch_set_config(&requested_touch_config);
+    const bool recalibrate = touch_recalibrate_requested;
+    int rc = power_suspending() ? -EBUSY :
+             (recalibrate ? touch_recalibrate() : touch_set_config(&requested_touch_config));
     send_ack(touch_config_req_id, rc == -EBUSY ? synoring_AckStatus_ACK_ERR_BUSY :
              (rc ? synoring_AckStatus_ACK_ERR_INVALID : synoring_AckStatus_ACK_OK),
-             rc ? "touch config failed; read status or reboot" : NULL);
+             !rc ? NULL : (recalibrate ? "touch recalibration failed; reboot"
+                                       : "touch config failed; read status or reboot"));
     send_status_notify();
     atomic_clear(&touch_config_busy);
 }
@@ -239,19 +249,55 @@ static void on_command(const uint8_t *buf, uint16_t len, uint64_t received_us)
 	switch (cmd.which_cmd) {
     case synoring_Command_set_touch_config_tag: {
         const synoring_TouchConfig *p = &cmd.cmd.set_touch_config;
-        struct touch_config tc = {p->enter_threshold, p->hold_threshold,
-            p->noise_floor, p->release_ms, p->sensitivity};
-        if (!touch_config_valid(&tc)) {
+        /* Start from the applied values: an empty per-electrode list keeps
+         * them, so a client that only knows the five scalar fields does not
+         * wipe a per-electrode calibration. */
+        struct touch_config tc;
+        (void)touch_get_config(&tc);
+        tc.enter_threshold = p->enter_threshold; tc.hold_threshold = p->hold_threshold;
+        tc.noise_floor = p->noise_floor; tc.release_ms = p->release_ms;
+        tc.sensitivity = p->sensitivity;
+        const pb_size_t offsets = p->electrode_sensitivity_offset_count;
+        const pb_size_t gains = p->electrode_gain_pct_count;
+        bool lists_ok = (!offsets || offsets == TOUCH_ELECTRODES) &&
+                        (!gains || gains == TOUCH_ELECTRODES);
+        for (int i = 0; lists_ok && i < TOUCH_ELECTRODES; i++) {
+            if (offsets) {
+                const int32_t v = p->electrode_sensitivity_offset[i];
+                lists_ok = v >= -3 && v <= 3;
+                tc.electrode_offset[i] = (int8_t)v;
+            }
+            if (gains) {
+                tc.electrode_gain[i] = p->electrode_gain_pct[i];
+            }
+        }
+        struct touch_config scalars = TOUCH_CONFIG_UNIFORM(tc.enter_threshold,
+            tc.hold_threshold, tc.noise_floor, tc.release_ms, tc.sensitivity);
+        if (!touch_config_valid(&scalars)) {
             send_ack(cmd.req_id, synoring_AckStatus_ACK_ERR_RANGE, "require floor < hold < enter <= 255");
+        } else if (!lists_ok || !touch_config_valid(&tc)) {
+            send_ack(cmd.req_id, synoring_AckStatus_ACK_ERR_RANGE, "electrodes: 6 values, level 0..3, gain 25..400");
         } else if (!atomic_cas(&touch_config_busy, 0, 1)) {
             send_ack(cmd.req_id, synoring_AckStatus_ACK_ERR_BUSY, "touch calibration busy");
         } else {
             requested_touch_config = tc;
+            touch_recalibrate_requested = false;
             touch_config_req_id = cmd.req_id;
             k_work_submit(&touch_config_work);
         }
         break;
     }
+    case synoring_Command_recalibrate_touch_tag:
+        /* Shares the worker and its busy flag with set_touch_config: both
+         * reset the chip and must not overlap. */
+        if (!atomic_cas(&touch_config_busy, 0, 1)) {
+            send_ack(cmd.req_id, synoring_AckStatus_ACK_ERR_BUSY, "touch calibration busy");
+        } else {
+            touch_recalibrate_requested = true;
+            touch_config_req_id = cmd.req_id;
+            k_work_submit(&touch_config_work);
+        }
+        break;
     case synoring_Command_start_stream_tag:
     case synoring_Command_stop_stream_tag: {
         int rc = stream_start(cmd.which_cmd == synoring_Command_start_stream_tag);
@@ -444,8 +490,11 @@ static void stream_thread(void *a, void *b, void *c)
                 summary = true;
                 // One averaged sample stands in for the withheld rest period.
                 batch.samples_count = 1;
+                // Qvar is not averaged: the newest reading stands for the window.
+                const int32_t qvar = batch.samples[fifo_count - 1].qvar;
                 batch.samples[0] = (synoring_ImuSample){.gx = mean[0], .gy = mean[1], .gz = mean[2],
-                                                      .ax = mean[3], .ay = mean[4], .az = mean[5]};
+                                                      .ax = mean[3], .ay = mean[4], .az = mean[5],
+                                                      .qvar = qvar};
                 batch.t_dev_us = mean_us;
                 batch.stream_boundary = false;
                 // The summary keeps the orientation of the newest sample.

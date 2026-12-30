@@ -21,7 +21,7 @@ target_include_directories(app PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/proto)
 
 target_sources(app PRIVATE src/main.c src/proto_io.c src/imu.c src/imu_fifo.c src/ble_service.c src/touch.c src/pmic.c)
 target_sources(app PRIVATE src/devclock.c src/devinfo.c src/device_name.c)
-target_sources(app PRIVATE src/stream_profile.c src/motion_gate.c)
+target_sources(app PRIVATE src/stream_profile.c src/motion_gate.c src/imu_fifo.c)
 target_sources(app PRIVATE src/power.c)
 target_sources(app PRIVATE src/battery_warning.c src/battery_monitor.c src/battery_soc.c)
 target_sources(app PRIVATE src/touch_tracker.c)

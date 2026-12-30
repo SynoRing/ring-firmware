@@ -1,6 +1,7 @@
 #include "imu.h"
 #include "imu_fifo.h"
 #include "devclock.h"
+#include "devlog.h"
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/byteorder.h>
 #include <zephyr/sys/printk.h>
@@ -25,6 +26,8 @@
 #define REG_CTRL2	0x11  /* gyro  ODR / op-mode */
 #define REG_CTRL3	0x12  /* SW_RESET / IF_INC / BDU */
 #define REG_CTRL6	0x15  /* gyro full-scale */
+#define REG_CTRL7	0x16  /* Qvar enable / input impedance / pins */
+#define REG_COUNTER_BDR1 0x0B  /* AH_QVAR_BATCH_EN */
 #define REG_CTRL8	0x17  /* accel full-scale */
 #define REG_OUTX_L_G	0x22  /* gyro  X,Y,Z */
 #define REG_OUTZ_L_A	0x28  /* accel Z,Y,X (BX order!) */
@@ -33,6 +36,21 @@
 #define CTRL3_IF_INC	BIT(2)
 #define CTRL3_SW_RESET	BIT(0)
 #define OPMODE_HP	(0x0 << 4)
+
+/* Qvar (DS13771 Rev 4 section 6.6 and CTRL7, p.36/p.63). `qvar-pins` in the
+ * devicetree names the pins that carry an electrode: bit 0 = AH1/QVAR1
+ * (pin 6), bit 1 = AH2/QVAR2 (pin 9). Zero (the default) leaves Qvar off,
+ * which is what boards with both pins strapped need. Input impedance stays
+ * at the 2.4 GOhm reset value; no notch or high-pass filter, so the channel
+ * runs at 240 Hz with the full 0..318 Hz band (Table 21). */
+#define QVAR_PINS	DT_PROP_OR(IMU_NODE, qvar_pins, 0)
+#define QVAR_PRESENT	(QVAR_PINS != 0)
+#define CTRL7_AH_QVAR_EN	BIT(7)
+#define CTRL7_AH_QVAR1_EN	BIT(3)
+#define CTRL7_AH_QVAR2_EN	BIT(2)
+#define CTRL7_QVAR	(CTRL7_AH_QVAR_EN | ((QVAR_PINS & 1) ? CTRL7_AH_QVAR1_EN : 0) | \
+			 ((QVAR_PINS & 2) ? CTRL7_AH_QVAR2_EN : 0))
+#define BDR1_AH_QVAR_BATCH_EN	BIT(2)
 
 /* The IMU has a TWIM to itself on every board; bus, address and INT1 pin come
  * from the devicetree `imu` node. */
@@ -115,7 +133,19 @@ static bool motion_mode;
 #define FIFO_MAX_WORDS (IMU_FIFO_MAX_SAMPLES * 3) /* see imu_fifo_configure() */
 static bool want_orientation, fifo_orientation;
 static uint32_t fifo_words;      /* tagged words per batch == watermark */
-static uint32_t fifo_slot_words; /* tagged words per time slot, rounded up */
+static uint32_t fifo_slot_words; /* tagged words per sample period, rounded up */
+/* With Qvar batched the FIFO is read one word at a time until the batch is
+ * full, instead of one watermark of words per call: see imu_fifo_configure(). */
+static bool fifo_qvar;
+static bool qvar_on;      /* AH_QVAR_EN is set in the chip */
+static bool fifo_rate_logged;
+static uint32_t fifo_words_read, fifo_words_mark;
+/* Below 240 Hz the FIFO also holds Qvar slots without an IMU sample, so the
+ * first watermark after a start can fall between two IMU samples. Reading up
+ * to the last whole sample leaves exactly the words that make every later
+ * watermark land on an IMU slot, so that first batch only locks the phase:
+ * its interrupt time must not seed the sample clock. */
+static bool phase_lock_pending;
 static struct imu_fifo_parser parser;
 static uint8_t fifo_raw[FIFO_MAX_WORDS * IMU_FIFO_WORD_BYTES];
 static struct imu_fifo_sample fifo_out[IMU_FIFO_MAX_SAMPLES];
@@ -146,6 +176,20 @@ static int sflp_configure(bool enabled)
     if (!rc) rc = emb_update(EMB_FUNC_EN_A, BIT(1), enabled ? BIT(1) : 0);
     if (lsm_wr(REG_FUNC_CFG_ACCESS, 0)) return -EIO;
     return rc;
+}
+
+bool imu_has_qvar(void) { return QVAR_PRESENT; }
+
+/* The Qvar chain may only be switched on while both sensors are powered
+ * down (CTRL7 description), and it requires the accelerometer in
+ * high-performance mode (section 6.6), so it is off outside streaming. */
+static int qvar_set(bool on)
+{
+    if (!QVAR_PRESENT || on == qvar_on) return 0;
+    if (lsm_wr(REG_CTRL1, 0) || lsm_wr(REG_CTRL2, 0) ||
+        lsm_wr(REG_CTRL7, on ? CTRL7_QVAR : 0)) return -EIO;
+    qvar_on = on;
+    return 0;
 }
 static void fifo_isr(const struct device *port, struct gpio_callback *cb, uint32_t pins)
 {
@@ -196,6 +240,7 @@ int imu_init(void)
 
 	/* global settings: BDU + auto-increment */
 	lsm_wr(REG_CTRL3, CTRL3_BDU | CTRL3_IF_INC);
+	qvar_on = false;	/* the reset cleared CTRL7 */
 
 	/* apply cached config (defaults: 120 Hz / 4 g / 2000 dps) */
 	uint8_t odr_bits = odr_to_bits(cur_odr);
@@ -310,35 +355,54 @@ int imu_fifo_configure(bool enabled, uint32_t batch)
     const bool orientation = enabled && want_orientation;
     if ((orientation || fifo_orientation) && sflp_configure(orientation)) return -EIO;
     fifo_orientation = orientation;
-    fifo_slot_words = orientation ? 4 : 3;
-    /* One read takes a whole watermark of words and must never hold more
-     * than IMU_FIFO_MAX_SAMPLES samples, also while the fusion words are
-     * missing (before the block's first output). So with orientation the
-     * watermark is capped at the word count of a full batch without them,
-     * which shortens the batch: 9 samples, or 10 above the fusion rate. */
-    const bool halved = cur_odr > SFLP_MAX_HZ;
-    if (orientation) {
-        while (batch * 3 + (halved ? batch / 2 : batch) > IMU_FIFO_MAX_SAMPLES * 3)
-            batch -= halved ? 2 : 1;
+    /* Qvar is batched up to its own rate. Above it the FIFO layout with Qvar
+     * has not been measured, so the channel stays off and samples carry 0. */
+    fifo_qvar = enabled && QVAR_PRESENT && cur_odr <= IMU_QVAR_ODR_HZ;
+    if (fifo_qvar) {
+        /* Read word by word until the batch is full: the parser then holds
+         * each sample until the Qvar (and game-rotation) word of its time
+         * slot is in, and the watermark only decides when to start reading. */
+        imu_fifo_parser_wait(&parser, true, orientation);
+        fifo_slot_words = imu_fifo_qvar_words_per_sample(cur_odr) + (orientation ? 1 : 0);
+        fifo_batch = batch;
+        fifo_words = batch * fifo_slot_words;
+    } else {
+        fifo_slot_words = orientation ? 4 : 3;
+        /* One read takes a whole watermark of words and must never hold more
+         * than IMU_FIFO_MAX_SAMPLES samples, also while the fusion words are
+         * missing (before the block's first output). So with orientation the
+         * watermark is capped at the word count of a full batch without them,
+         * which shortens the batch: 9 samples, or 10 above the fusion rate. */
+        const bool halved = cur_odr > SFLP_MAX_HZ;
+        if (orientation) {
+            while (batch * 3 + (halved ? batch / 2 : batch) > IMU_FIFO_MAX_SAMPLES * 3)
+                batch -= halved ? 2 : 1;
+        }
+        fifo_batch = batch;
+        fifo_words = batch * 3;
+        if (orientation) fifo_words += halved ? batch / 2 : batch;
     }
-    fifo_batch = batch;
-    fifo_words = batch * 3;
-    if (orientation) fifo_words += halved ? batch / 2 : batch;
+    fifo_rate_logged = false;
+    fifo_words_read = fifo_words_mark = 0;
+    phase_lock_pending = fifo_qvar && cur_odr < IMU_QVAR_ODR_HZ;
     // ST AN5845 section 6.4: BX is 1/46080 s (21.7 us), not 25 us.
     period_us = 1e6 / (cur_odr * (1.0 + 0.0013 * freq_fine));
     if (!enabled) return imu_wake_on_motion(true);
     motion_mode = false;
-    if (lsm_wr(0x5e, 0) || lsm_wr(REG_CTRL1, odr_to_bits(cur_odr)) ||
+    if (lsm_wr(0x5e, 0) || qvar_set(fifo_qvar) || lsm_wr(REG_CTRL1, odr_to_bits(cur_odr)) ||
         lsm_wr(REG_CTRL2, odr_to_bits(cur_odr))) return -EIO;
     uint8_t odr = odr_to_bits(cur_odr);
-    // WTM counts tagged words: accel + gyro + timestamp (+ game rotation) per time slot.
+    // WTM counts tagged words: accel + gyro + timestamp (+ game rotation) per time slot,
+    // plus the Qvar and timestamp words of one sample period when Qvar is batched.
     if (lsm_wr(0x50, 0x40) || lsm_wr(0x42, 0xaa) ||
         lsm_wr(0x07, fifo_words) || lsm_wr(0x08, 0) ||
+        lsm_wr(REG_COUNTER_BDR1, fifo_qvar ? BDR1_AH_QVAR_BATCH_EN : 0) ||
         lsm_wr(0x09, odr | (odr << 4)) || lsm_wr(0x0d, BIT(3)) ||
         lsm_wr(0x0a, 0x46)) return -EIO;
     fifo_enabled = true;
     return 0;
 }
+
 void imu_wait(void) { k_sem_take(&fifo_sem, K_MSEC(100)); }
 int imu_read_batch(synoring_ImuBatch *batch)
 {
@@ -355,6 +419,47 @@ int imu_read_batch(synoring_ImuBatch *batch)
     uint64_t anchor = irq_us;
     k_spin_unlock(&irq_lock, key);
     *batch = (synoring_ImuBatch)synoring_ImuBatch_init_zero;
+    unsigned count = 0;
+    if (fifo_qvar) {
+        // Stop at a full batch; the parser keeps a half-read time slot across
+        // calls, so the words already taken out of the FIFO are never lost.
+        for (unsigned w = 0; w < words && count < fifo_batch; w++) {
+            uint8_t raw[IMU_FIFO_WORD_BYTES];
+            // ST PID reads TAG + six bytes per transaction, not past address 0x7e.
+            if (i2c_burst_read(i2c_dev, LSM_ADDR, 0x78, raw, sizeof(raw))) return -EIO;
+            fifo_words_read++;
+            count += imu_fifo_parse(&parser, raw, 1, fifo_out + count, fifo_batch - count);
+        }
+    } else {
+        // One batch worth of words per call. The parser keeps its state across
+        // calls, so a time slot that straddles two reads is not lost.
+        if (cur_odr > FIFO_BURST_ABOVE_HZ) {
+            if (i2c_burst_read(i2c_dev, LSM_ADDR, 0x78, fifo_raw, fifo_words * IMU_FIFO_WORD_BYTES))
+                return -EIO;
+        } else {
+            for (unsigned w = 0; w < fifo_words; w++) {
+                // ST PID reads TAG + six bytes per transaction, not past address 0x7e.
+                if (i2c_burst_read(i2c_dev, LSM_ADDR, 0x78, fifo_raw + w * IMU_FIFO_WORD_BYTES,
+                                   IMU_FIFO_WORD_BYTES)) return -EIO;
+            }
+        }
+        fifo_words_read += fifo_words;
+        count = imu_fifo_parse(&parser, fifo_raw, fifo_words, fifo_out, ARRAY_SIZE(fifo_out));
+    }
+    for (unsigned n = 0; n < count; n++) {
+        const struct imu_fifo_sample *f = &fifo_out[n];
+        batch->samples[n] = (synoring_ImuSample){
+            .ax = f->accel[0], .ay = f->accel[1], .az = f->accel[2],
+            .gx = f->gyro[0], .gy = f->gyro[1], .gz = f->gyro[2], .qvar = f->qvar};
+        if (fifo_orientation) {
+            for (int axis = 0; axis < 3; axis++)
+                sys_put_le16((uint16_t)f->quat[axis], &batch->orientation.bytes[n * 6 + axis * 2]);
+        }
+    }
+    batch->samples_count = count;
+    batch->orientation.size = fifo_orientation ? count * 6 : 0;
+    if (!batch->samples_count) return -EAGAIN;
+    if (phase_lock_pending) { phase_lock_pending = false; return -EAGAIN; }
     batch->odr_hz = cur_odr;
     batch->stream_boundary = boundary;
     // Reanchor at boundaries; ISR service jitter must not become sample jitter.
@@ -366,44 +471,29 @@ int imu_read_batch(synoring_ImuBatch *batch)
         double target = anchor - (fifo_batch - 1) * period_us;
         double error = target - next_us;
         next_us += MAX(-20.0, MIN(20.0, error * 0.1));
-        if (!measured_anchor) { measured_anchor = anchor; measured_samples = 0; }
+        if (!measured_anchor) {
+            measured_anchor = anchor; measured_samples = 0;
+            fifo_words_mark = fifo_words_read;
+        }
         else if (anchor - measured_anchor >= 1000000 && measured_samples) {
             double measured = (double)(anchor - measured_anchor) / measured_samples;
             if (measured > period_us * .97 && measured < period_us * 1.03)
                 period_us = period_us * .9 + measured * .1;
+            // Once per stream start on Qvar boards: the watermark rests on a
+            // measured words-per-sample figure, so report what the FIFO holds.
+            if (fifo_qvar && !fifo_rate_logged) {
+                fifo_rate_logged = true;
+                (void)devlog("imu fifo %u words / %u samples, expect %u each",
+                             (unsigned)(fifo_words_read - fifo_words_mark),
+                             (unsigned)measured_samples, (unsigned)fifo_slot_words);
+            }
+            fifo_words_mark = fifo_words_read;
             measured_anchor = anchor; measured_samples = 0;
         }
         previous_anchor = anchor;
     }
     batch->sample_period_us = period_us;
     batch->t_dev_us = (uint64_t)(next_us + 0.5);
-    // One batch worth of words per call. The parser keeps its state across
-    // calls, so a time slot that straddles two reads is not lost.
-    if (cur_odr > FIFO_BURST_ABOVE_HZ) {
-        if (i2c_burst_read(i2c_dev, LSM_ADDR, 0x78, fifo_raw, fifo_words * IMU_FIFO_WORD_BYTES))
-            return -EIO;
-    } else {
-        for (unsigned w = 0; w < fifo_words; w++) {
-            // ST PID reads TAG + six bytes per transaction, not past address 0x7e.
-            if (i2c_burst_read(i2c_dev, LSM_ADDR, 0x78, fifo_raw + w * IMU_FIFO_WORD_BYTES,
-                               IMU_FIFO_WORD_BYTES)) return -EIO;
-        }
-    }
-    const unsigned count = imu_fifo_parse(&parser, fifo_raw, fifo_words, fifo_out,
-                                          ARRAY_SIZE(fifo_out));
-    for (unsigned n = 0; n < count; n++) {
-        const struct imu_fifo_sample *f = &fifo_out[n];
-        batch->samples[n] = (synoring_ImuSample){
-            .ax = f->accel[0], .ay = f->accel[1], .az = f->accel[2],
-            .gx = f->gyro[0], .gy = f->gyro[1], .gz = f->gyro[2]};
-        if (fifo_orientation) {
-            for (int axis = 0; axis < 3; axis++)
-                sys_put_le16((uint16_t)f->quat[axis], &batch->orientation.bytes[n * 6 + axis * 2]);
-        }
-    }
-    batch->samples_count = count;
-    batch->orientation.size = fifo_orientation ? count * 6 : 0;
-    if (!batch->samples_count) return -EAGAIN;
     next_us += batch->samples_count * period_us;
     measured_samples += batch->samples_count;
     boundary = false;
@@ -415,7 +505,9 @@ int imu_wake_on_motion(bool enabled)
     fifo_enabled = false; motion_mode = enabled;
     // AN5845: LP accel (2 averages), 30 Hz, gyro off; wake high-pass
     // threshold 2/64 full scale, latched interrupt routed to INT1.
-    if (lsm_wr(0x0d, 0) || lsm_wr(0x0a, 0) || lsm_wr(REG_CTRL2, 0) ||
+    // Qvar must be off first: it needs the accelerometer in high performance.
+    if (lsm_wr(0x0d, 0) || lsm_wr(0x0a, 0) || qvar_set(false) ||
+        lsm_wr(REG_COUNTER_BDR1, 0) || lsm_wr(REG_CTRL2, 0) ||
         lsm_wr(REG_CTRL1, enabled ? 0x44 : 0) || lsm_wr(0x50, enabled ? 0x80 : 0) ||
         lsm_wr(0x56, 0x01) || lsm_wr(0x5b, 2) || lsm_wr(0x5c, 0) ||
         lsm_wr(0x5e, enabled ? BIT(5) : 0)) return -EIO;

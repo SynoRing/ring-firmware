@@ -4,6 +4,7 @@
 #include "device_name.h"
 #include "proto_io.h"
 #include "pmic.h"
+#include "imu.h"
 #include <app_version.h>
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/bluetooth.h>
@@ -89,6 +90,7 @@ void devinfo_build(synoring_DeviceInfo *i)
     i->caps.hard_reset_on_battery = pmic_hard_reset_on_battery();
     i->caps.orientation = imu_ok;
     i->caps.orientation_max_hz = IMU_ORIENTATION_MAX_HZ;
+    i->caps.qvar = imu_ok && imu_has_qvar();
 }
 
 static int refresh(void)

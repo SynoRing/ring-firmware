@@ -84,8 +84,10 @@ def find_cc():
 
 def run_extracted(cc):
     source = (REPO / "src/touch.c").read_text(encoding="utf-8")
-    body = source[source.index("static int provision(void)"):
-                  source.index("\nstatic uint32_t device_id;")]
+    # The retry wrapper provision() uses, taken from the same source.
+    retry = source[source.index("#define LP_I2C_TRIES"):source.index("\n\n", source.index("#define MBR3_RETRY"))]
+    body = retry + "\n" + source[source.index("static int provision(void)"):
+                                 source.index("\nstatic uint32_t device_id;")]
     with tempfile.TemporaryDirectory(prefix="touch-save-") as tmp:
         scratch = Path(tmp)
         path = scratch / "provision.c"
