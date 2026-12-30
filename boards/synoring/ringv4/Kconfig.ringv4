@@ -1,0 +1,8 @@
+# Ring board v4 (PCB1_4): nRF54L15 WLCSP (CAAA, 1524 kB RRAM / 256 kB RAM) on a
+# rigid-flex board. Only the application core is used: ringv4/nrf54l15/cpuapp.
+config BOARD_RINGV4
+	select SOC_NRF54L15_CPUAPP if BOARD_RINGV4_NRF54L15_CPUAPP
+
+config SYNORING_HW_REV
+	string "Ring hardware revision"
+	default "v4"

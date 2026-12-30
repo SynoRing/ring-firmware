@@ -1,0 +1,6 @@
+board:
+  name: ringv4
+  full_name: ringv4
+  vendor: synoring
+  socs:
+    - name: nrf54l15

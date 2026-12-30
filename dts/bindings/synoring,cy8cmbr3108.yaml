@@ -1,0 +1,18 @@
+description: |
+  Infineon/Cypress CY8CMBR3108 CapSense controller, accessed register-level
+  by src/touch.c.
+
+  App-local binding (deliberately not "cypress,cy8cmbr3xxx", so the Zephyr
+  input driver is never pulled in). The parent node is the I2C bus.
+
+compatible: "synoring,cy8cmbr3108"
+
+include: i2c-device.yaml
+
+properties:
+  hi-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      HI (host interrupt) output, open-drain active low. Also the System OFF
+      touch wake source (SENSE low).

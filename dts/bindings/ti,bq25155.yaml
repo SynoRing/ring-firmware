@@ -1,0 +1,8 @@
+description: |
+  TI BQ25155 charger / power-path PMIC with LS/LDO and a 16-bit ADC
+  (register-compatible superset of the BQ21061 for what src/pmic.c uses).
+  Fitted on ringv4.
+
+compatible: "ti,bq25155"
+
+include: synoring,bq2x-charger.yaml

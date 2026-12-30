@@ -1,0 +1,10 @@
+identifier: ringv4/nrf54l15/cpuapp
+name: ringv4 board (nRF54L15)
+vendor: synoring
+type: mcu
+arch: arm
+ram: 256
+flash: 664
+toolchain:
+  - zephyr
+supported: []

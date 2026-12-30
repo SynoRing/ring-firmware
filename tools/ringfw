@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""ringfw: developer tools for the SynoRing firmware.
+
+    ringfw log                         follow the ring's log over SWD until Ctrl+C
+    ringfw log 60 --save log.txt       for 60 seconds, also written to a file
+    ringfw log --key                   only the lines that tell a boot's story
+    ringfw capture --duration 30       fixed-time log capture, located through the linker map
+    ringfw sync-proto ../sdk           copy the protocol files from an SDK checkout
+    ringfw sync-proto ../sdk --check   fail if the copy differs
+
+`log` and `capture` read the firmware's RTT log through a CMSIS-DAP probe.
+They attach without resetting, halting or unlocking the target, and need
+pyocd 0.42 or later (for its nrf54l target). Nothing else may use the probe
+meanwhile.
+
+Run it as `tools/ringfw ...` (or `python tools/ringfw ...` on Windows).
+"""
+import argparse
+import logging
+import re
+import shutil
+import struct
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROTO_FILES = ("synoring.proto", "synoring.options")
+
+RTT_ID = b"SEGGER RTT"
+# The ring's nRF54L15 needs pyocd's own nrf54l target: the generic cortex_m
+# target finds no core on it. auto_unlock stays off: nothing here erases.
+TARGET = "nrf54l"
+SWD_HZ = 1000000
+DEVICEID = 0x00FFC304  # FICR DEVICEID[0]
+KEY_LINES = ("=== synoring", "Booting", "RESETREAS", "[recovery]", "[pmic] OK", "[pmic] VBAT",
+             "no ACK", "failed", "IMU init", "touch init", "advertising as", "ASSERT", "FATAL",
+             "FAULT", "[ota]", "[ble]")
+
+
+class NoProbe(RuntimeError):
+    pass
+
+
+def connect(target):
+    """A pyocd session attached to the running target."""
+    try:
+        from pyocd.core.helpers import ConnectHelper
+    except ImportError:
+        sys.exit("ringfw: this command needs pyocd 0.42 or later (pip install pyocd)")
+    # pyocd warns about an unrecognized board ID on every connect with some
+    # CMSIS-DAP probes; it is harmless.
+    logging.getLogger("pyocd").setLevel(logging.ERROR)
+    # Look first: without a probe pyocd would otherwise wait forever.
+    if not ConnectHelper.get_all_connected_probes(blocking=False, print_wait_message=False):
+        raise NoProbe("no debug probe is connected to this computer")
+    session = ConnectHelper.session_with_chosen_probe(
+        blocking=False, target_override=target, connect_mode="attach",
+        options={"frequency": SWD_HZ, "auto_unlock": False})
+    if session is None:
+        raise NoProbe("no debug probe was selected")
+    return session
+
+
+def find_block(t, hint):
+    """Address of the RTT control block: the usual place first, then the start of RAM."""
+    if bytes(t.read_memory_block8(hint, len(RTT_ID))) == RTT_ID:
+        return hint
+    tail = b""
+    for address in range(0x20000000, 0x20010000, 4096):
+        data = tail + bytes(t.read_memory_block8(address, 4096))
+        index = data.find(RTT_ID)
+        if index >= 0:
+            return address - len(tail) + index
+        tail = data[1 - len(RTT_ID):]
+    return None
+
+
+def cmd_log(args):
+    """Follow the log across reboots and power drops.
+
+    Acts as the RTT host: it advances the buffer's read offset, so the
+    firmware never finds its buffer full and drops lines.
+    """
+    t0 = time.time()
+    save = open(args.save, "a", encoding="utf-8") if args.save else None
+
+    def say(text):
+        line = "[%7.1fs] %s" % (time.time() - t0, text)
+        print(line, flush=True)
+        if save:
+            save.write(line + "\n")
+            save.flush()
+
+    def expired():
+        return args.seconds and time.time() - t0 >= args.seconds
+
+    connected, last_note, boots = None, 0.0, 0
+    try:
+        while not expired():
+            try:
+                with connect(args.target) as session:
+                    t = session.target
+                    dev = t.read_memory_block32(DEVICEID, 2)
+                    if not connected:
+                        say("connected to SynoRing_%04X (DEVICEID %08X%08X)"
+                            % (dev[0] & 0xFFFF, dev[1], dev[0]))
+                    connected = True
+                    block, pending, waiting_since = None, b"", time.time()
+                    while not expired():
+                        if block is None or bytes(t.read_memory_block8(block, len(RTT_ID))) != RTT_ID:
+                            block = find_block(t, args.cb)
+                            if block is None:
+                                if time.time() - waiting_since >= 2 and time.time() - last_note >= 5:
+                                    say("firmware is not running (stopped in the bootloader, or restarting)")
+                                    last_note = time.time()
+                                time.sleep(0.05)
+                                continue
+                        waiting_since = time.time()
+                        buf, size, wr, rd = (t.read32(block + off) for off in (0x1C, 0x20, 0x24, 0x28))
+                        if (not (0x20000000 <= buf < 0x20040000) or not (0 < size <= 0x4000)
+                                or wr >= size or rd >= size):
+                            time.sleep(0.02)  # the firmware is still setting the block up
+                            continue
+                        if wr != rd:
+                            if wr > rd:
+                                data = bytes(t.read_memory_block8(buf + rd, wr - rd))
+                            else:
+                                data = bytes(t.read_memory_block8(buf + rd, size - rd))
+                                if wr:
+                                    data += bytes(t.read_memory_block8(buf, wr))
+                            t.write32(block + 0x28, wr)  # tell the firmware this much is read
+                            pending += data
+                            while b"\n" in pending:
+                                raw, pending = pending.split(b"\n", 1)
+                                line = raw.decode("utf-8", "replace").rstrip()
+                                if "*** Booting" in line:
+                                    boots += 1
+                                    say("-------- boot %d --------" % boots)
+                                if line and (not args.key or any(key in line for key in KEY_LINES)):
+                                    say("| " + line)
+                        time.sleep(0.03)
+            except KeyboardInterrupt:
+                raise
+            except NoProbe as error:
+                if connected is None or connected or time.time() - last_note >= 5:
+                    say("%s, waiting for one" % error)
+                    last_note = time.time()
+                connected = False
+                time.sleep(0.5)
+            except Exception as error:  # SWD dropped: brownout, reset, or no board
+                reason = (str(error).splitlines() or [type(error).__name__])[0][:60]
+                if connected:
+                    say("SWD dropped: %s" % reason)
+                    last_note = time.time()
+                elif connected is None or time.time() - last_note >= 3:
+                    say("cannot reach the MCU, retrying (no power on the board, or the probe "
+                        "clip is not seated): %s" % reason)
+                    last_note = time.time()
+                connected = False
+                time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+    say("done, saw %d boot(s)" % boots)
+    return 0
+
+
+def cmd_capture(args):
+    """Capture the log for a fixed time, finding the RTT block through the linker map."""
+    if not args.map.is_file():
+        sys.exit("ringfw: no linker map at %s; pass --map <build dir>/<application dir>/zephyr/zephyr.map"
+                 % args.map)
+    symbols = args.map.read_text()
+    match = re.search(r"(0x[0-9a-f]+)\s+_SEGGER_RTT\b", symbols)
+    if not match:
+        sys.exit("ringfw: %s has no _SEGGER_RTT symbol" % args.map)
+    address = int(match[1], 16)
+    debug_address = None
+    if args.touch_debug:
+        debug_match = re.search(r"(0x[0-9a-f]+)\s+touch_debug_enabled\b", symbols)
+        if not debug_match:
+            sys.exit("ringfw: the image in %s has no touch_debug_enabled symbol" % args.map)
+        debug_address = int(debug_match[1], 16)
+    try:
+        session = connect(args.target)
+    except NoProbe as error:
+        sys.exit("ringfw: %s" % error)
+    with session:
+        target = session.target
+        header = bytes(target.read_memory_block8(address, 48))
+        if not header.startswith(RTT_ID):
+            sys.exit("ringfw: no RTT block where the map says; the ring runs a different image "
+                     "than %s" % args.map)
+        _, buffer, size, written, read, _ = struct.unpack_from("<6I", header, 24)
+        if not args.existing:
+            read = written
+            target.write32(address + 40, read)
+        if debug_address is not None:
+            target.write32(debug_address, 1)
+        try:
+            deadline = time.monotonic() + args.duration
+            while time.monotonic() < deadline:
+                written = target.read32(address + 36)
+                if written != read:
+                    count = written - read if written > read else size - read
+                    data = bytes(target.read_memory_block8(buffer + read, count))
+                    read = (read + count) % size
+                    target.write32(address + 40, read)
+                    print(data.decode("utf8", errors="replace"), end="", flush=True)
+                time.sleep(.05)
+        finally:
+            if debug_address is not None:
+                target.write32(debug_address, 0)
+    return 0
+
+
+def cmd_sync_proto(args):
+    """Copy proto/ from an SDK checkout, or compare with it."""
+    source = args.sdk / "proto"
+    missing = [name for name in PROTO_FILES if not (source / name).is_file()]
+    if missing:
+        sys.exit("ringfw: %s is not an SDK checkout (no proto/%s)" % (args.sdk, missing[0]))
+    different = [name for name in PROTO_FILES
+                 if (source / name).read_bytes() != (ROOT / "proto" / name).read_bytes()]
+    if args.check:
+        for name in different:
+            print("proto/%s differs from %s" % (name, source / name), file=sys.stderr)
+        if not different:
+            print("proto/ matches %s" % source)
+        return 1 if different else 0
+    for name in different:
+        shutil.copyfile(source / name, ROOT / "proto" / name)
+        print("updated proto/%s" % name)
+    if not different:
+        print("proto/ already matches %s" % source)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="ringfw", description="Developer tools for the SynoRing firmware.")
+    commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
+
+    def probe_options(p):
+        p.add_argument("--target", default=TARGET, help="pyocd target name (default: %s)" % TARGET)
+
+    log = commands.add_parser("log", help="follow the ring's log over SWD, across reboots",
+                              description=cmd_log.__doc__.split("\n\n")[0])
+    log.add_argument("seconds", nargs="?", type=float, default=0,
+                     help="stop after this long (default: until Ctrl+C)")
+    log.add_argument("--save", help="also append the lines to this file")
+    log.add_argument("--key", action="store_true",
+                     help="only boot / PMIC / BLE / recovery / error lines")
+    log.add_argument("--cb", type=lambda v: int(v, 0), default=0x20001010,
+                     help="RTT control block address to try first")
+    probe_options(log)
+    log.set_defaults(run=cmd_log)
+
+    capture = commands.add_parser("capture", help="capture the log for a fixed time",
+                                  description=cmd_capture.__doc__)
+    capture.add_argument("--map", type=Path, default=Path("build/ring-firmware/zephyr/zephyr.map"),
+                         help="linker map of the application image running on the ring "
+                              "(default: build/ring-firmware/zephyr/zephyr.map)")
+    capture.add_argument("--duration", type=float, default=90,
+                         help="seconds to capture (default: 90)")
+    capture.add_argument("--existing", action="store_true",
+                         help="also print what is already in the RTT buffer")
+    capture.add_argument("--touch-debug", action="store_true",
+                         help="enable the touch controller's raw/baseline diagnostics meanwhile")
+    probe_options(capture)
+    capture.set_defaults(run=cmd_capture)
+
+    sync = commands.add_parser("sync-proto", help="copy the protocol files from an SDK checkout",
+                               description=cmd_sync_proto.__doc__)
+    sync.add_argument("sdk", type=Path, help="path to a checkout of SynoRing/sdk")
+    sync.add_argument("--check", action="store_true",
+                      help="do not copy; exit 1 if proto/ differs from the checkout")
+    sync.set_defaults(run=cmd_sync_proto)
+
+    args = parser.parse_args(argv)
+    return args.run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

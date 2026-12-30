@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  proto:
+    name: Protocol copy matches the SDK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read the pinned SDK ref
+        id: pin
+        run: echo "ref=$(cat proto/SDK_REF)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: SynoRing/sdk
+          ref: ${{ steps.pin.outputs.ref }}
+          path: sdk
+      - run: python3 tools/ringfw sync-proto sdk --check
+
+  build:
+    name: Build and host tests
+    runs-on: ubuntu-24.04
+    container: ghcr.io/nrfconnect/sdk-nrf-toolchain:v3.3.1
+    defaults:
+      run:
+        shell: bash # required by the toolchain image
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ring-firmware
+      - name: Fetch nRF Connect SDK v3.3.1
+        run: |
+          west init -m https://github.com/nrfconnect/sdk-nrf --mr v3.3.1 ncs
+          cd ncs
+          west update --narrow -o=--depth=1
+      - name: Build
+        run: |
+          git config --global --add safe.directory '*'
+          cd ncs
+          west build --sysbuild -b ringv4/nrf54l15/cpuapp -d "$GITHUB_WORKSPACE/build" \
+              "$GITHUB_WORKSPACE/ring-firmware" -- -DBOARD_ROOT="$GITHUB_WORKSPACE/ring-firmware"
+      - name: Host tests
+        env:
+          SYNORING_PROTO_GEN: ${{ github.workspace }}/build/ring-firmware/proto
+          NANOPB_ROOT: ${{ github.workspace }}/ncs/modules/lib/nanopb
+        run: |
+          python3 -m pip install pytest
+          cd ring-firmware
+          python3 -m pytest tests/host -q
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: |
+            build/merged_ringv4_nrf54l15_cpuapp.hex
+            build/ring-firmware/zephyr/zephyr.signed.bin
+            build/dfu_application.zip

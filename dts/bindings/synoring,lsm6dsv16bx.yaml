@@ -1,0 +1,16 @@
+description: |
+  ST LSM6DSV16BX IMU, accessed register-level by src/imu.c.
+
+  App-local binding (deliberately not "st,lsm6dsv16x", so the Zephyr sensor
+  driver is never pulled in). The parent node is the I2C bus the IMU sits on.
+
+compatible: "synoring,lsm6dsv16bx"
+
+include: i2c-device.yaml
+
+properties:
+  irq-gpios:
+    type: phandle-array
+    required: true
+    description: |
+      INT1 output. Also the System OFF motion wake source (SENSE high).

@@ -1,0 +1,8 @@
+# Build output (west build -d build, build-<name>, ...)
+build*/
+
+# Editor / machine-local config (holds an absolute toolchain path)
+.vscode/settings.json
+
+# Python bytecode from the host tests and tools
+__pycache__/

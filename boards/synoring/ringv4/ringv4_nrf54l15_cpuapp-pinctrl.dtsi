@@ -1,0 +1,38 @@
+/* Ring v4 (PCB1_4, nRF54L15 CAAA). Pins from the PCB netlist.
+ *
+ * Serial instances are tied to a pin port on the nRF54L15: 20-22 serve P1,
+ * 30 serves P0. Both buses have external 4.7 k pull-ups to VDD3V0 (R1-R4),
+ * so no internal bias. */
+&pinctrl {
+	/* IMU bus: net SCL = ball D6 = P1.04, net SDA = ball D7 = P1.06. */
+	i2c21_default: i2c21_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SCL, 1, 4)>,
+				<NRF_PSEL(TWIM_SDA, 1, 6)>;
+		};
+	};
+
+	i2c21_sleep: i2c21_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SCL, 1, 4)>,
+				<NRF_PSEL(TWIM_SDA, 1, 6)>;
+			low-power-enable;
+		};
+	};
+
+	/* Touch + PMIC bus: net I2CSCL = ball E1 = P0.03, I2CSDA = ball F1 = P0.01. */
+	i2c30_default: i2c30_default {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SCL, 0, 3)>,
+				<NRF_PSEL(TWIM_SDA, 0, 1)>;
+		};
+	};
+
+	i2c30_sleep: i2c30_sleep {
+		group1 {
+			psels = <NRF_PSEL(TWIM_SCL, 0, 3)>,
+				<NRF_PSEL(TWIM_SDA, 0, 1)>;
+			low-power-enable;
+		};
+	};
+};

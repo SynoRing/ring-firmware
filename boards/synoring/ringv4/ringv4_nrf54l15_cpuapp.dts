@@ -1,0 +1,164 @@
+/dts-v1/;
+
+#include <arm/nordic/nrf54l15_cpuapp.dtsi>
+#include "ringv4_nrf54l15_cpuapp-pinctrl.dtsi"
+
+/*
+ * Ring v4 (PCB1_4): nRF54L15 WLCSP + BQ25155 + LSM6DSV16BX + CY8CMBR3108.
+ * There is no external flash: both MCUboot slots are in the internal RRAM.
+ *
+ *   i2c21 (TWIM21, P1): IMU LSM6DSV16BX 0x6A (SA0 = GND).
+ *   i2c30 (TWIM30, P0): touch CY8CMBR3108 0x37 + PMIC BQ25155 0x6B.
+ *
+ * Console is SEGGER RTT over SWD (prj.conf); no UART is routed. nRESET is not
+ * connected on this PCB.
+ */
+
+/ {
+	model = "ringv4 board (nRF54L15)";
+	compatible = "synoring,ringv4-nrf54l15-cpuapp";
+
+	chosen {
+		zephyr,sram = &cpuapp_sram;
+		zephyr,flash = &cpuapp_rram;
+		zephyr,flash-controller = &rram_controller;
+		zephyr,code-partition = &slot0_partition;
+	};
+};
+
+&cpuapp_sram {
+	status = "okay";
+};
+
+/* Neither crystal has load capacitors on the PCB: the SoC's internal ones are
+ * set to the crystals' rated load. */
+&hfxo {
+	load-capacitors = "internal";
+	load-capacitance-femtofarad = <8000>;   /* X3 X1E0002510059: 32 MHz, CL 8 pF */
+};
+
+&lfxo {
+	load-capacitors = "internal";
+	load-capacitance-femtofarad = <9000>;   /* X4 X161032768KLD2SI: CL 9 pF */
+};
+
+&clock {
+	status = "okay";
+};
+
+&regulators {
+	status = "okay";
+};
+
+/* L6 (4.7 uH) sits between DCC and DECD. */
+&vregmain {
+	status = "okay";
+	regulator-initial-mode = <NRF5X_REG_MODE_DCDC>;
+};
+
+&grtc {
+	owned-channels = <0 1 2 3 4 5 6 7 8 9 10 11>;
+	/* Channels 7-11 reserved for Zero Latency IRQs, 3-4 for FLPR */
+	child-owned-channels = <3 4 7 8 9 10 11>;
+	status = "okay";
+};
+
+&radio {
+	status = "okay";
+};
+
+&temp {
+	status = "okay";
+};
+
+&gpio0 {
+	status = "okay";
+};
+
+&gpio1 {
+	status = "okay";
+};
+
+&gpiote20 {
+	status = "okay";
+};
+
+&gpiote30 {
+	status = "okay";
+};
+
+/* Internal VDD input only; no external analog pin or divider required. */
+&adc {
+	status = "okay";
+};
+
+&i2c21 {
+	status = "okay";
+	zephyr,pm-device-runtime-auto;
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c21_default>;
+	pinctrl-1 = <&i2c21_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	imu: imu@6a {
+		compatible = "synoring,lsm6dsv16bx";
+		reg = <0x6a>;
+		irq-gpios = <&gpio1 7 GPIO_ACTIVE_HIGH>;                  /* INT1 -> E7 P1.07 */
+	};
+};
+
+&i2c30 {
+	status = "okay";
+	zephyr,pm-device-runtime-auto;
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c30_default>;
+	pinctrl-1 = <&i2c30_sleep>;
+	pinctrl-names = "default", "sleep";
+
+	touch: touch@37 {
+		compatible = "synoring,cy8cmbr3108";
+		reg = <0x37>;
+		/* R5 pulls HI up to VDD3V0; the internal pull-up is enabled as well,
+		 * as it is for the System OFF wake in src/power.c. */
+		hi-gpios = <&gpio1 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;   /* HI -> F7 P1.08 */
+	};
+
+	pmic: charger@6b {
+		compatible = "ti,bq25155";
+		reg = <0x6b>;
+		lp-gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;                    /* /LP -> G1 P0.00 */
+	};
+};
+
+/* The application core owns the first 1428 kB of the 1524 kB RRAM; the last
+ * 96 kB stay reserved for the (unused) FLPR core, as in the SoC dtsi.
+ * MCUboot write-protects its own partition before it starts the application,
+ * and the nRF54L can protect at most 62 kB that way, so the bootloader gets
+ * 60 kB instead of Nordic's usual 64. */
+&cpuapp_rram {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		boot_partition: partition@0 {
+			label = "mcuboot";
+			reg = <0x0 DT_SIZE_K(60)>;
+		};
+
+		slot0_partition: partition@f000 {
+			label = "image-0";
+			reg = <0xf000 DT_SIZE_K(664)>;
+		};
+
+		slot1_partition: partition@b5000 {
+			label = "image-1";
+			reg = <0xb5000 DT_SIZE_K(664)>;
+		};
+
+		storage_partition: partition@15b000 {
+			label = "storage";
+			reg = <0x15b000 DT_SIZE_K(40)>;
+		};
+	};
+};

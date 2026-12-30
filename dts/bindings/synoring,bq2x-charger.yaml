@@ -1,0 +1,12 @@
+# Common properties of the TI BQ2x charger + LS/LDO PMICs driven by src/pmic.c
+# (the BQ25155 on ringv4). The parent node is the I2C bus the PMIC sits on.
+
+include: i2c-device.yaml
+
+properties:
+  lp-gpios:
+    type: phandle-array
+    description: |
+      /LP input (active low). Battery-only I2C needs /LP high; driving it low
+      puts the PMIC into Low Power mode, where the LS/LDO keeps its state but
+      I2C is disabled. Omit when the pin is strapped on the PCB.
